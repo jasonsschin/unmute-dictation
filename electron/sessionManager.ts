@@ -359,7 +359,7 @@ class SessionManager {
     // finish rendering the window before osascript Cmd+C fires,
     // which can disrupt window ordering
     if (!this.currentSession.selectedText) {
-      setTimeout(() => this.captureSelection(mode), 50)
+      setTimeout(() => this.captureSelection(mode), 150)
     }
 
     // Notify main process (for Escape shortcut registration)

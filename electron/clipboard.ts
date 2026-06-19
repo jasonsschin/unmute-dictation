@@ -85,7 +85,10 @@ function simulateViaKeyPoster(command: string | null): Promise<void> {
 
 function simulateViaOsascript(key: string, modifier: string): Promise<void> {
   return new Promise((resolve, reject) => {
-    const script = `tell application "System Events" to keystroke "${key}" using ${modifier} down`
+    const keyCode = key === 'c' ? 8 : (key === 'v' ? 9 : null)
+    const script = keyCode
+      ? `tell application "System Events" to key code ${keyCode} using {${modifier} down}`
+      : `tell application "System Events" to keystroke "${key}" using {${modifier} down}`
     // Use execFile to skip shell overhead (~10-20ms faster than exec)
     execFile('/usr/bin/osascript', ['-e', script], (err, _stdout, stderr) => {
       if (err) {
