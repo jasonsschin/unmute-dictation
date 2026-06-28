@@ -4,6 +4,7 @@
   "description": "Voice-first text manipulation desktop app",
   "main": "./dist/electron/main.js",
   "scripts": {
+    "test": "node --test tests/*.test.mjs",
     "dev": "electron-vite dev",
     "build": "electron-vite build",
     "preview": "electron-vite preview",
@@ -11,7 +12,8 @@
     "compile:whisper": "node scripts/download-whisper.js",
     "compile:llama": "node scripts/download-llama.js",
     "compile:key-poster": "node scripts/build-key-poster.js",
-    "compile:native": "npm run compile:globe && npm run compile:key-poster && npm run compile:whisper && npm run compile:llama",
+    "compile:key-sender": "node scripts/build-key-sender-addon.js",
+    "compile:native": "npm run compile:globe && npm run compile:key-poster && npm run compile:key-sender && npm run compile:whisper && npm run compile:llama",
     "setup:faster-whisper": "node scripts/setup-faster-whisper.js",
     "predev": "npm run compile:native",
     "prebuild": "npm run compile:native",

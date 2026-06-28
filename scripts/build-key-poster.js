@@ -31,7 +31,7 @@ console.log('[key-poster] Compiling Swift binary...')
 
 try {
   execSync(
-    `swiftc -O -o "${OUTPUT_BINARY}" "${SWIFT_SOURCE}" -framework CoreGraphics -framework Foundation`,
+    `swiftc -O -o "${OUTPUT_BINARY}" "${SWIFT_SOURCE}" -framework AppKit -framework CoreGraphics -framework Foundation`,
     { stdio: 'inherit' }
   )
   // Make executable

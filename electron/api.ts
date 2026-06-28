@@ -10,6 +10,7 @@ import { CHUNKING, JUNK_DETECTION, REQUEST_TIMEOUT_MS, STT_CLOUD_TIMEOUT_MS } fr
 import { localLLMManager } from './localLLM'
 import { whisperManager } from './whisper'
 import { hasApiKey } from './keyStore'
+import { applyVocabularyCorrections, type VocabularyCorrection } from './vocabulary'
 
 // ─── Cloud→local STT fallback ───
 // Transcription is resilient: if a Groq key is set we try the cloud first (on a
@@ -288,18 +289,24 @@ export async function pipelineProcess(
     sttEndpoint?: string
     sttLanguage?: string
     inputLanguage?: string
+    vocabularyCorrections?: VocabularyCorrection[]
     onFallback?: (reason: string) => void
   } = {},
   signal?: AbortSignal,
 ): Promise<PipelineResult> {
   const dictationOutcome = await transcribeWithFallback(audioBuffer, options, signal, options.onFallback)
   const transcript = dictationOutcome.text
+  const correctedTranscript = applyVocabularyCorrections(transcript, options.vocabularyCorrections || [])
 
-  let instruction = options.instruction ?? null
+  let rawInstruction = options.instruction ?? null
+  let instruction = rawInstruction
+    ? applyVocabularyCorrections(rawInstruction, options.vocabularyCorrections || [])
+    : null
   if (options.instructionAudio) {
     // Don't re-fire the fallback notice for the second clip in the same session.
     const instrOutcome = await transcribeWithFallback(options.instructionAudio, { sttLanguage: options.sttLanguage }, signal)
-    instruction = instrOutcome.text
+    rawInstruction = instrOutcome.text
+    instruction = applyVocabularyCorrections(instrOutcome.text, options.vocabularyCorrections || [])
   }
 
   // If STT fell back to local, the LLM (cloud-only in v1) likely won't reach either.
@@ -308,21 +315,21 @@ export async function pipelineProcess(
   // Dictation with a junk/silent transcript → no output.
   if (flowType === 'dictation' && isJunkTranscript(transcript)) {
     return {
-      output: '', transcript, instructionTranscript: instruction,
+      output: '', transcript, instructionTranscript: rawInstruction,
       usedFallback: false, fallbackReason: null, skippedLLM: true, quota: null,
     }
   }
 
-  const content = flowType === 'context' ? null : transcript
+  const content = flowType === 'context' ? null : correctedTranscript
   const result = await chatWithFallback(
     flowType, content, options.context ?? null, instruction,
-    !!options.chunked, transcript || instruction || '', options.inputLanguage, signal,
+    !!options.chunked, correctedTranscript || instruction || '', options.inputLanguage, signal,
   )
 
   return {
     output: result.output,
     transcript,
-    instructionTranscript: instruction,
+    instructionTranscript: rawInstruction,
     usedFallback: result.usedFallback,
     fallbackReason: result.fallbackReason,
     skippedLLM: false,
@@ -342,13 +349,18 @@ export async function pipelineTransform(
     instruction?: string | null
     inputLanguage?: string
     sttProvider?: string
+    vocabularyCorrections?: VocabularyCorrection[]
   } = {},
   signal?: AbortSignal,
 ): Promise<TransformResult> {
-  const content = flowType === 'context' ? null : (transcript || '')
-  const rawFallback = transcript || options.instruction || ''
+  const correctedTranscript = applyVocabularyCorrections(transcript || '', options.vocabularyCorrections || [])
+  const correctedInstruction = options.instruction
+    ? applyVocabularyCorrections(options.instruction, options.vocabularyCorrections || [])
+    : null
+  const content = flowType === 'context' ? null : correctedTranscript
+  const rawFallback = correctedTranscript || correctedInstruction || ''
   return chatWithFallback(
-    flowType, content, options.context ?? null, options.instruction ?? null,
+    flowType, content, options.context ?? null, correctedInstruction,
     !!options.chunked, rawFallback, options.inputLanguage, signal,
   )
 }

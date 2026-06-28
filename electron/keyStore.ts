@@ -6,6 +6,7 @@
 import { app, safeStorage } from 'electron'
 import path from 'path'
 import fs from 'fs'
+import { appendRuntimeLog } from './runtimeLog'
 
 function keyFilePath(): string {
   return path.join(app.getPath('userData'), 'groq-key.enc')
@@ -20,15 +21,22 @@ function load(): void {
   loaded = true
   try {
     const file = keyFilePath()
-    if (!fs.existsSync(file)) return
-    if (!safeStorage.isEncryptionAvailable()) {
-      console.warn('[keyStore] OS encryption unavailable — cannot read stored key')
+    if (!fs.existsSync(file)) {
+      appendRuntimeLog('keyStore', 'no stored API key')
       return
     }
+    if (!safeStorage.isEncryptionAvailable()) {
+      console.warn('[keyStore] OS encryption unavailable — cannot read stored key')
+      appendRuntimeLog('keyStore', 'OS encryption unavailable')
+      return
+    }
+    appendRuntimeLog('keyStore', 'stored API key file found; decrypting')
     const encrypted = fs.readFileSync(file)
     cached = safeStorage.decryptString(encrypted)
+    appendRuntimeLog('keyStore', 'stored API key loaded')
   } catch (err) {
     console.error('[keyStore] Failed to load key:', err instanceof Error ? err.message : err)
+    appendRuntimeLog('keyStore', 'failed to load key', err instanceof Error ? err.message : err)
     cached = null
   }
 }
@@ -37,6 +45,15 @@ function load(): void {
 export function getApiKey(): string | null {
   load()
   return cached
+}
+
+/**
+ * Eagerly decrypt the stored key once, if present. On macOS this may trigger
+ * the Keychain/safeStorage prompt, so run it during app startup instead of
+ * during the dictation-to-paste path.
+ */
+export function warmApiKeyStore(): void {
+  load()
 }
 
 /** Whether a key is currently stored. */

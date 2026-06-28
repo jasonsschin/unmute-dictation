@@ -18,6 +18,10 @@ export default function History() {
     loadSessions()
 
     // Listen for retry status updates from main process
+    window.electronAPI.onSessionCreated((session) => {
+      setSessions(prev => [session, ...prev.filter(s => s.id !== session.id)])
+    })
+
     window.electronAPI.onRetryStatus((sessionId, status, data) => {
       if (status === 'processing') {
         setRetryingIds(prev => new Set(prev).add(sessionId))
@@ -39,6 +43,7 @@ export default function History() {
     })
 
     return () => {
+      window.electronAPI.removeAllListeners('session:created')
       window.electronAPI.removeAllListeners('session:retry-status')
     }
   }, [])

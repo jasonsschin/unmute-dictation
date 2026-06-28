@@ -39,3 +39,47 @@ Tracked issues observed during testing. All are equal priority. To be addressed 
 **Component:** LLM formatting
 **Issue:** This extends issue #3. The problem is broader than just spelling-then-word — it also occurs when a user says the word first and then spells it for clarity (e.g., "My name is Zodiak, Z-O-D-I-A-K"), or spells it first and then says the word (e.g., "Z-O-D-I-A-K, Zodiak"). In both cases, the output retains both the spelled-out letters and the word itself. The LLM formatting step does not recognize that the spelling is a clarification signal, regardless of whether it comes before or after the word.
 **Expected:** Only the final intended word should appear in the output. Whether the user says the word then spells it, or spells it then says the word, the output should contain only the correctly-spelled word. The letter-by-letter spelling should always be treated as a correction/clarification hint and stripped entirely from the final text.
+
+---
+
+## Resolved Regression Records
+
+### R1. Raw `c` inserted before dictation output
+**Status:** Fixed locally, built, and redeployed on 2026-06-26.
+**Component:** Session start / selected-text capture / paste injection.
+**Observed symptom:** A short press of the trigger activation key could insert a literal `c` at the active cursor before the dictated text was pasted. Example observed output: `cDid this work?`
+
+**Brew investigation:** This was investigated as a possible Homebrew overwrite after a recent `brew update`. Brew was ruled out as the active cause: the `unmute` cask was pinned, and `/Applications/unmute.app` was a real local app bundle rather than a symlink into the Homebrew Caskroom. The installed bundle also contained the custom native key sender addon from the local build.
+
+**Cause:** Plain dictation still scheduled an automatic selected-text capture step at session start. That capture path synthesized Cmd+C before transcription so the app could inspect selected text. In terminal/editor-like targets, the synthetic copy event could be received as a raw `c` character at the active cursor. Earlier paste fixes moved copy/paste toward a native sender and target-aware activation, but the regression remained because the app still attempted synthetic Cmd+C capture for normal dictation.
+
+**Contributing confusion:** Replacing the ad-hoc signed local app bundle can reset macOS Accessibility/TCC trust. That caused separate paste failures until `unmute` was removed and re-added or toggled in System Settings -> Privacy & Security -> Accessibility. This permission reset made the behavior look like a Brew/update regression, but it was distinct from the raw `c` insertion.
+
+**Implemented fix:**
+- Plain dictation no longer schedules selected-text capture.
+- `captureSelectedText()` no longer synthesizes Cmd+C at all. It fails closed and only returns existing clipboard text when an explicit clipboard fallback is requested.
+- Instruction mode can still use clipboard text as context, but without generating copy keystrokes.
+- Paste insertion remains target-aware and uses the app-owned native sender for Cmd+V.
+- Runtime logging was added around paste-target capture, native sender loading, output copy, paste completion, and disabled synthetic Cmd+C capture.
+
+**Key files changed:**
+- `electron/sessionManager.ts` - gates selection capture to instruction sessions only.
+- `electron/clipboard.ts` - disables synthetic Cmd+C capture and keeps native target-aware paste.
+- `electron/pasteTarget.ts` - captures the intended foreground paste target before the HUD changes focus.
+- `electron/nativeKeySender.ts` and `native/macos/key-sender-addon.mm` - load and provide the app-owned native key sender.
+- `electron/selectionCaptureScheduler.ts` - delays/cancels optional selection capture so short presses do not race into stale sessions.
+- `tests/clipboard-native-only.test.mjs` - verifies capture does not post Cmd+C.
+- `tests/paste-target.test.mjs` and `tests/selection-capture-scheduler.test.mjs` - cover target-aware paste support and capture scheduling.
+
+**Validation performed:**
+- `npm test` passed.
+- `npx tsc --noEmit` passed.
+- `git diff --check` passed.
+- `npm run build` passed.
+- `npx electron-builder --mac dir` passed.
+- `codesign --verify --deep --strict /Applications/unmute.app` passed after redeploy.
+- Runtime logs before the fix showed `native key sender posted c` immediately before paste; the fixed dictation path should not emit a copy/c event for normal dictation.
+
+**Manual validation requirement:** After any local redeploy, confirm Accessibility is trusted for the newly replaced `/Applications/unmute.app`. Then repeat a short trigger press in the same target app. Expected behavior is dictated text pasted at the cursor with no leading `c`.
+
+**Future guardrail:** Do not reintroduce synthetic Cmd+C for normal dictation. If selected-text support is needed again, prefer a safer Accessibility API-based selection read, or require explicit user-copied clipboard context.

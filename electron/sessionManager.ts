@@ -4,12 +4,18 @@ import { whisperManager } from './whisper'
 import { fasterWhisperManager } from './fasterWhisper'
 import { captureSelectedText, injectOutput, copyToClipboard } from './clipboard'
 import { saveAudioFile, saveAudioChunk } from './audio'
-import { getWidgetWindow, showHUD, hideHUD, cancelPendingHide } from './windowManager'
+import { getWidgetWindow, showHUD, hideHUD, cancelPendingHide, prepareHUDForTextInjection } from './windowManager'
 import { setTrayRecording, setTrayIdle } from './tray'
 import { broadcastError } from './errorLogger'
 import { simplifyError } from './errorUtils'
 import { features } from './featureFlags'
 import { hasApiKey } from './keyStore'
+import { SelectionCaptureScheduler, type SelectionCaptureMode } from './selectionCaptureScheduler'
+import { getFrontmostPasteTarget, type PasteTarget } from './pasteTarget'
+import { VocabularyCorrectionStore, type VocabularyCorrection } from './vocabulary'
+import { cleanAndCorrectTranscript, stitchChunks } from './transcriptPostProcessing'
+
+export { cleanTranscript } from './transcriptPostProcessing'
 
 type FlowType = 'dictation' | 'transform' | 'quote' | 'context' | 'instruction'
 
@@ -39,49 +45,13 @@ function isLLMRefusal(text: string): boolean {
   return refusalPatterns.some(pattern => pattern.test(lower))
 }
 
-/**
- * Special bracketed tokens whisper.cpp emits for non-speech segments.
- * They must be stripped wherever they appear — including mid-transcript when
- * chunked dictation stitches a silent chunk between two spoken ones.
- */
-const WHISPER_SENTINELS_RE = /\[\s*(?:BLANK_AUDIO|SILENCE|\*SILENCE\*|MUSIC|INAUDIBLE|NO\s*SPEECH|NOISE|SOUND|APPLAUSE|LAUGHTER)\s*\]/gi
-
-/**
- * Lightweight deterministic cleanup for raw dictation output — no LLM.
- * Trims, normalises whitespace, strips whisper.cpp non-speech sentinels
- * (anywhere in the text, not just when the whole transcript is one), and
- * removes trailing hallucinations that commonly appear on terminal silence
- * (e.g. "Thank you.", "Thanks for watching.", "Please subscribe.").
- */
-export function cleanTranscript(text: string): string {
-  if (!text) return ''
-  let t = text.replace(/\r/g, '')
-  // Drop whisper sentinels wherever they appear (chunk-level or whole-string).
-  t = t.replace(WHISPER_SENTINELS_RE, ' ').trim()
-  if (!t) return ''
-  // normalise runs of spaces/tabs and excessive blank lines
-  t = t.replace(/[ \t]{2,}/g, ' ').replace(/\n{3,}/g, '\n\n')
-  // strip well-known trailing STT hallucinations on silence
-  t = t.replace(/[\s]*(?:thanks? for watching[.!]?|please subscribe[.!]?|thank you[.!]?)\s*$/i, '').trim()
-  return t
-}
-
-/** Join per-chunk transcripts into one clean block (deterministic, no LLM). */
-function stitchChunks(transcripts: string[]): string {
-  // Strip sentinels per-chunk first so a silent chunk doesn't survive the
-  // join, then run the full cleanup on the stitched whole.
-  const cleaned = transcripts
-    .map((t) => t.replace(WHISPER_SENTINELS_RE, ' ').trim())
-    .filter(Boolean)
-  return cleanTranscript(cleaned.join(' '))
-}
-
 interface SessionState {
   sessionId: string
   dictationAudio: Buffer | null
   instructionAudio: Buffer | null
   selectedText: string | null
   selectedTextRole: 'quote' | 'context' | null
+  pasteTarget: PasteTarget | null
   dictationTranscript: string | null
   instructionTranscript: string | null
   output: string | null
@@ -100,6 +70,11 @@ function sendToWidget(channel: string, ...args: unknown[]): void {
 
 class SessionManager {
   private currentSession: SessionState | null = null
+  private selectionCaptureScheduler = new SelectionCaptureScheduler(
+    (mode, sessionId) => this.captureSelection(mode, sessionId),
+    () => this.currentSession?.sessionId ?? null,
+    (sessionId) => this.currentSession?.sessionId === sessionId && this.currentSession.status === 'recording' && !this.isProcessing
+  )
   private authToken: string | null = null
   private outputMode: 'paste' | 'clipboard' = 'paste'
   private llmProvider: 'cloud' | 'local-llm' = 'cloud'
@@ -110,6 +85,7 @@ class SessionManager {
   private sttLanguage: string = 'en'  // Dev-only: Whisper language hint
   private inputLanguage: 'en' | 'hinglish' = 'en'  // User-facing input language setting
   private serverConfig: ServerConfig | null = null
+  private vocabularyStore = new VocabularyCorrectionStore()
 
   // Processing lock — prevents new sessions during API calls
   private isProcessing = false
@@ -258,6 +234,23 @@ class SessionManager {
     return this.inputLanguage
   }
 
+  setVocabularyCorrections(entries: VocabularyCorrection[]): void {
+    const normalized = this.vocabularyStore.set(entries)
+    console.log('[session] Vocabulary corrections updated:', normalized.length)
+  }
+
+  getVocabularyCorrections(): VocabularyCorrection[] {
+    return this.vocabularyStore.get()
+  }
+
+  prepareTranscriptForOutput(text: string): string {
+    return cleanAndCorrectTranscript(text, this.vocabularyStore.get())
+  }
+
+  private correctTranscript(text: string | null | undefined): string {
+    return this.vocabularyStore.apply(text || '')
+  }
+
   /**
    * Compute the effective STT language, accounting for dev overrides.
    * Priority: dev sttLanguage override > inputLanguage-derived > default 'en'
@@ -321,6 +314,10 @@ class SessionManager {
     console.log('╚══════════════════════════════════════════╝')
     console.log('[session] Mode:', mode)
     console.log('[session] Has auth token:', !!this.authToken)
+    const pasteTarget = getFrontmostPasteTarget()
+    if (pasteTarget) {
+      console.log('[session] Paste target:', pasteTarget.name, pasteTarget.bundleId)
+    }
 
     // Clear any pending undo state and cancel old auto-hide timers
     this.clearUndoState()
@@ -335,6 +332,7 @@ class SessionManager {
         instructionAudio: null,
         selectedText: null,
         selectedTextRole: null,
+        pasteTarget,
         dictationTranscript: null,
         instructionTranscript: null,
         output: null,
@@ -346,20 +344,23 @@ class SessionManager {
       console.log('[session] New session created:', sessionId)
     } else {
       console.log('[session] Reusing existing session:', this.currentSession.sessionId)
+      if (!this.currentSession.pasteTarget && pasteTarget) {
+        this.currentSession.pasteTarget = pasteTarget
+      }
     }
 
-    // Show HUD FIRST — before clipboard capture, which runs osascript Cmd+C
-    // and can briefly interfere with macOS window focus/ordering
+    // Show HUD before any optional context capture so macOS window ordering is
+    // settled before the recording session continues.
     showHUD()
     setTrayRecording(mode)
     sendToWidget('recording:start', mode, this.currentSession.sessionId)
     console.log('[session] HUD shown, recording:start sent for mode:', mode)
 
-    // Capture selected text AFTER HUD is shown — delay to let macOS
-    // finish rendering the window before osascript Cmd+C fires,
-    // which can disrupt window ordering
-    if (!this.currentSession.selectedText) {
-      setTimeout(() => this.captureSelection(mode), 150)
+    // Only instruction sessions may use clipboard text as context. Plain
+    // dictation must never synthesize Cmd+C: some terminal/editor targets can
+    // receive that as a raw "c" even when Accessibility is trusted.
+    if (mode === 'instruction' && !this.currentSession.selectedText) {
+      this.selectionCaptureScheduler.schedule(this.currentSession.sessionId, mode)
     }
 
     // Notify main process (for Escape shortcut registration)
@@ -415,6 +416,7 @@ class SessionManager {
     }
 
     console.log('[session] STOP recording, mode:', mode)
+    this.selectionCaptureScheduler.cancel(this.currentSession?.sessionId)
     sendToWidget('recording:stop')
 
     // Notify main process (for Escape shortcut unregistration)
@@ -638,6 +640,7 @@ class SessionManager {
       console.warn('[session] processSession called but no current session!')
       return
     }
+    this.selectionCaptureScheduler.cancel(session.sessionId)
 
     // Lock processing IMMEDIATELY — blocks new sessions, chains, and duplicate processSession calls
     // This must happen before the grace period to prevent concurrent entry
@@ -763,7 +766,7 @@ class SessionManager {
             console.log(`[session] ⏱ Pipeline STT-only returned: ${tPostFetch - tPreFetch}ms`)
 
             session.dictationTranscript = transcript
-            const output = cleanTranscript(transcript)
+            const output = this.prepareTranscriptForOutput(transcript)
 
             if (!output || output === '[BLANK_AUDIO]') {
               console.log('[session] Pipeline STT-only: empty/blank transcript, skipping output')
@@ -790,7 +793,8 @@ class SessionManager {
             const tInjectStart = Date.now()
             if (this.outputMode === 'paste') {
               console.log('[session] Injecting output via paste...')
-              await injectOutput(output)
+              prepareHUDForTextInjection()
+              await injectOutput(output, session.pasteTarget)
             } else {
               console.log('[session] Copying output to clipboard...')
               copyToClipboard(output)
@@ -827,6 +831,7 @@ class SessionManager {
               sttEndpoint: this.sttEndpoint,
               sttLanguage: this.getEffectiveSTTLanguage(),
               inputLanguage: this.inputLanguage,
+              vocabularyCorrections: this.getVocabularyCorrections(),
               onFallback: (r) => this.notifyEngineFallback(r),
             },
             controller.signal
@@ -845,7 +850,7 @@ class SessionManager {
 
           // If pipeline returned empty/skipped and we have a transcript, use it as fallback
           if (pipelineResult.skippedLLM || (!output && pipelineResult.transcript)) {
-            output = pipelineResult.transcript
+            output = this.correctTranscript(pipelineResult.transcript)
             if (pipelineResult.skippedLLM && !pipelineResult.output) {
               // Junk transcript — skip output entirely
               console.log('[session] Pipeline: junk transcript, skipping output')
@@ -885,7 +890,8 @@ class SessionManager {
           const tInjectStart = Date.now()
           if (this.outputMode === 'paste') {
             console.log('[session] Injecting output via paste...')
-            await injectOutput(output)
+            prepareHUDForTextInjection()
+            await injectOutput(output, session.pasteTarget)
           } else {
             console.log('[session] Copying output to clipboard...')
             copyToClipboard(output)
@@ -1097,11 +1103,13 @@ class SessionManager {
       } else {
         let output: string
         const transformStart = Date.now()
+        const correctedDictationTranscript = this.correctTranscript(session.dictationTranscript)
+        const correctedInstructionTranscript = this.correctTranscript(session.instructionTranscript)
         console.log('[session] Running flow:', session.flowType)
 
         switch (session.flowType) {
           case 'quote':
-            output = `> ${session.selectedText}\n\n${session.dictationTranscript || ''}`
+            output = `> ${session.selectedText}\n\n${this.prepareTranscriptForOutput(session.dictationTranscript || '')}`
             console.log('[session] Quote flow output (no LLM):', JSON.stringify(output))
             break
 
@@ -1110,7 +1118,7 @@ class SessionManager {
             // is cleaned deterministically in code. Formatting is on-demand only
             // (via a Control instruction → transform/instruction flows).
             console.log('[session] Dictation flow — raw transcript (no LLM)')
-            output = cleanTranscript(session.dictationTranscript || '')
+            output = this.prepareTranscriptForOutput(session.dictationTranscript || '')
             break
 
           case 'context':
@@ -1120,27 +1128,31 @@ class SessionManager {
                 const localOutput = await localTransformText(
                   null,
                   session.selectedText,
-                  session.instructionTranscript,
+                  correctedInstructionTranscript,
                   'context',
                   false,
                   controller.signal
                 )
                 output = localOutput
                 // Client-side fallback for local LLM only
-                if ((!output || output.trim() === '') && session.instructionTranscript) {
+                if ((!output || output.trim() === '') && correctedInstructionTranscript) {
                   console.log('[session] ⚠️ Local LLM returned empty for context flow — using raw instruction transcript')
-                  output = session.instructionTranscript
+                  output = correctedInstructionTranscript
                   session.errorMessage = 'formatting-fallback'
-                } else if (isLLMRefusal(output) && session.instructionTranscript) {
+                } else if (isLLMRefusal(output) && correctedInstructionTranscript) {
                   console.log('[session] ⚠️ Local LLM refused context flow — using raw instruction transcript')
-                  output = session.instructionTranscript
+                  output = correctedInstructionTranscript
                 }
               } else {
                 const result = await pipelineTransform(
                   session.instructionTranscript || '',
                   this.authToken,
                   'context',
-                  { context: session.selectedText, instruction: session.instructionTranscript },
+                  {
+                    context: session.selectedText,
+                    instruction: session.instructionTranscript,
+                    vocabularyCorrections: this.getVocabularyCorrections(),
+                  },
                   controller.signal
                 )
                 output = result.output
@@ -1151,7 +1163,7 @@ class SessionManager {
               }
             } catch (transformErr) {
               console.log('[session] ⚠️ Context transform failed, falling back to raw transcript:', transformErr instanceof Error ? transformErr.message : transformErr)
-              output = session.instructionTranscript || ''
+              output = correctedInstructionTranscript
               if (output) session.errorMessage = 'formatting-fallback'
             }
             break
@@ -1161,22 +1173,22 @@ class SessionManager {
             try {
               if (this.llmProvider === 'local-llm') {
                 const localOutput = await localTransformText(
-                  session.dictationTranscript,
+                  correctedDictationTranscript,
                   session.selectedTextRole === 'context' ? session.selectedText : null,
-                  session.instructionTranscript,
+                  correctedInstructionTranscript,
                   'transform',
                   false,
                   controller.signal
                 )
                 output = localOutput
                 // Client-side fallback for local LLM only
-                if ((!output || output.trim() === '') && session.dictationTranscript) {
+                if ((!output || output.trim() === '') && correctedDictationTranscript) {
                   console.log('[session] ⚠️ Local LLM returned empty for transform flow — using raw dictation transcript')
-                  output = session.dictationTranscript
+                  output = correctedDictationTranscript
                   session.errorMessage = 'formatting-fallback'
-                } else if (isLLMRefusal(output) && session.dictationTranscript) {
+                } else if (isLLMRefusal(output) && correctedDictationTranscript) {
                   console.log('[session] ⚠️ Local LLM refused transform flow — using raw dictation transcript')
-                  output = session.dictationTranscript
+                  output = correctedDictationTranscript
                 }
               } else {
                 const result = await pipelineTransform(
@@ -1186,6 +1198,7 @@ class SessionManager {
                   {
                     context: session.selectedTextRole === 'context' ? session.selectedText : null,
                     instruction: session.instructionTranscript,
+                    vocabularyCorrections: this.getVocabularyCorrections(),
                   },
                   controller.signal
                 )
@@ -1197,7 +1210,7 @@ class SessionManager {
               }
             } catch (transformErr) {
               console.log('[session] ⚠️ Transform flow failed, falling back to raw transcript:', transformErr instanceof Error ? transformErr.message : transformErr)
-              output = session.dictationTranscript || ''
+              output = correctedDictationTranscript
               if (output) session.errorMessage = 'formatting-fallback'
             }
             break
@@ -1209,19 +1222,19 @@ class SessionManager {
                 const localOutput = await localTransformText(
                   null,
                   null,
-                  session.instructionTranscript,
+                  correctedInstructionTranscript,
                   'instruction',
                   false,
                   controller.signal
                 )
                 output = localOutput
-                if ((!output || output.trim() === '') && session.instructionTranscript) {
+                if ((!output || output.trim() === '') && correctedInstructionTranscript) {
                   console.log('[session] ⚠️ Local LLM returned empty for instruction flow — using raw instruction transcript')
-                  output = session.instructionTranscript
+                  output = correctedInstructionTranscript
                   session.errorMessage = 'formatting-fallback'
-                } else if (isLLMRefusal(output) && session.instructionTranscript) {
+                } else if (isLLMRefusal(output) && correctedInstructionTranscript) {
                   console.log('[session] ⚠️ Local LLM refused instruction flow — using raw instruction transcript')
-                  output = session.instructionTranscript
+                  output = correctedInstructionTranscript
                 }
               } else {
                 // Send instruction transcript as the main transcript (pipeline expects non-empty transcript)
@@ -1229,7 +1242,7 @@ class SessionManager {
                   session.instructionTranscript || '',
                   this.authToken,
                   'instruction',
-                  {},
+                  { vocabularyCorrections: this.getVocabularyCorrections() },
                   controller.signal
                 )
                 output = result.output
@@ -1240,13 +1253,13 @@ class SessionManager {
               }
             } catch (transformErr) {
               console.log('[session] ⚠️ Instruction flow failed:', transformErr instanceof Error ? transformErr.message : transformErr)
-              output = session.instructionTranscript || ''
+              output = correctedInstructionTranscript
               if (output) session.errorMessage = 'formatting-fallback'
             }
             break
 
           default:
-            output = session.dictationTranscript || ''
+            output = correctedDictationTranscript
             console.log('[session] Default flow, using raw transcript')
         }
 
@@ -1259,7 +1272,8 @@ class SessionManager {
 
         if (this.outputMode === 'paste') {
           console.log('[session] Injecting output via paste...')
-          await injectOutput(output)
+          prepareHUDForTextInjection()
+          await injectOutput(output, session.pasteTarget)
         } else {
           console.log('[session] Copying output to clipboard...')
           copyToClipboard(output)
@@ -1346,6 +1360,7 @@ class SessionManager {
 
     console.log('[session] Session DISCARDED (too short):', this.currentSession.sessionId)
 
+    this.selectionCaptureScheduler.cancel(this.currentSession.sessionId)
     this.currentSession = null
     this.resetChunkState()
     setTrayIdle()
@@ -1361,6 +1376,7 @@ class SessionManager {
   /** Recording blocked because daily quota is exhausted. Show error in HUD. */
   quotaBlocked(): void {
     console.log('[session] 🚫 Recording blocked — daily quota exhausted')
+    this.selectionCaptureScheduler.cancel(this.currentSession?.sessionId)
     this.currentSession = null
     this.resetChunkState()
     setTrayIdle()
@@ -1373,6 +1389,7 @@ class SessionManager {
   /** Cancel session — simple cancel without undo (used by widget cancel button) */
   cancelSession(): void {
     console.log('[session] Session CANCELLED:', this.currentSession?.sessionId, '| wasProcessing:', this.isProcessing)
+    this.selectionCaptureScheduler.cancel(this.currentSession?.sessionId)
     this.abortController?.abort()
     this.isProcessing = false
     this.abortController = null
@@ -1393,6 +1410,7 @@ class SessionManager {
     console.log('[session] Session CANCELLED with undo window:', this.currentSession.sessionId)
 
     // Abort any in-flight API calls
+    this.selectionCaptureScheduler.cancel(this.currentSession.sessionId)
     this.abortController?.abort()
     this.isProcessing = false
     this.abortController = null
@@ -1486,12 +1504,17 @@ class SessionManager {
     cancelPendingHide()
   }
 
-  private async captureSelection(mode: 'dictation' | 'instruction'): Promise<void> {
+  private async captureSelection(mode: SelectionCaptureMode, sessionId: string): Promise<void> {
+    if (this.currentSession?.sessionId !== sessionId || this.currentSession.status !== 'recording') {
+      console.log('[session] Skipping stale selection capture for session:', sessionId)
+      return
+    }
+
     console.log('[session] Attempting to capture selected text, mode:', mode)
     try {
       const useClipboardFallback = mode === 'instruction'
-      const selectedText = await captureSelectedText(useClipboardFallback)
-      if (selectedText && this.currentSession) {
+      const selectedText = await captureSelectedText(useClipboardFallback, this.currentSession.pasteTarget)
+      if (selectedText && this.currentSession?.sessionId === sessionId && this.currentSession.status === 'recording') {
         this.currentSession.selectedText = selectedText
         this.currentSession.selectedTextRole = mode === 'dictation' ? 'quote' : 'context'
         console.log('[session] Captured selected text:', JSON.stringify(selectedText.substring(0, 80)))

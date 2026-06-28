@@ -1,5 +1,6 @@
 import { contextBridge, ipcRenderer } from 'electron'
 import type { UsageSummary } from './usageTracker'
+import type { VocabularyCorrection } from './vocabulary'
 
 const electronAPI = {
   // Recording control
@@ -37,6 +38,9 @@ const electronAPI = {
   },
   onRetryStatus: (callback: (sessionId: string, status: 'processing' | 'done' | 'error', data?: Record<string, unknown>) => void) => {
     ipcRenderer.on('session:retry-status', (_event, sessionId, status, data) => callback(sessionId, status, data))
+  },
+  onSessionCreated: (callback: (session: unknown) => void) => {
+    ipcRenderer.on('session:created', (_event, session) => callback(session))
   },
 
   // Widget
@@ -123,7 +127,7 @@ const electronAPI = {
   getLLMProvider: (): Promise<string> => ipcRenderer.invoke('settings:get-llm-provider'),
 
   // STT Settings
-  setSTTProvider: (provider: 'cloud' | 'local' | 'faster-whisper' | 'cartesia' | 'dual-whisper') => {
+  setSTTProvider: (provider: 'cloud' | 'local' | 'faster-whisper' | 'cartesia' | 'sarvam' | 'dual-whisper') => {
     ipcRenderer.send('settings:stt-provider', provider)
   },
   getSTTProvider: (): Promise<string> => ipcRenderer.invoke('settings:get-stt-provider'),
@@ -190,6 +194,18 @@ const electronAPI = {
     ipcRenderer.send('settings:input-language', language)
   },
   getInputLanguage: (): Promise<string> => ipcRenderer.invoke('settings:get-input-language'),
+
+  // Personal vocabulary corrections
+  setVocabularyCorrections: (entries: VocabularyCorrection[]) => {
+    ipcRenderer.send('settings:vocabulary-corrections', entries)
+  },
+  getVocabularyCorrections: (): Promise<VocabularyCorrection[]> => ipcRenderer.invoke('settings:get-vocabulary-corrections'),
+
+  // Output mode
+  setOutputMode: (mode: 'paste' | 'clipboard') => {
+    ipcRenderer.send('settings:output-mode', mode)
+  },
+  getOutputMode: (): Promise<string> => ipcRenderer.invoke('settings:get-output-mode'),
 
   // Dictation key + activation mode
   setDictationKey: (key: 'fn' | 'right-option') => {

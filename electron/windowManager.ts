@@ -245,5 +245,15 @@ export function hideHUD(): void {
   }, 220) // Matches hud-exit animation duration (200ms + buffer)
 }
 
+/** Remove the HUD from the focus stack before synthetic copy/paste. */
+export function prepareHUDForTextInjection(): void {
+  cancelPendingHide()
+  if (!hudWindow) return
+
+  hudWindow.setIgnoreMouseEvents(true)
+  hudWindow.setFocusable(false)
+  hudWindow.hide()
+}
+
 // Keep old name as alias for createHUDWindow (used by main.ts)
 export const createWidgetWindow = createHUDWindow

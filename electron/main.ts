@@ -10,7 +10,7 @@ import { app, BrowserWindow, ipcMain, globalShortcut, shell, systemPreferences }
 import { readFileSync, writeFileSync } from 'fs'
 import path from 'path'
 import { keyboardManager, KeyboardEvent } from './keyboard'
-import { sessionManager, cleanTranscript } from './sessionManager'
+import { sessionManager } from './sessionManager'
 import { whisperManager } from './whisper'
 import { fasterWhisperManager } from './fasterWhisper'
 import { localLLMManager } from './localLLM'
@@ -21,9 +21,17 @@ import { pipelineTranscribe, fetchServerConfig, isConfigStale, getCachedConfig, 
 import { createTray } from './tray'
 import { features, updateFeaturesFromConfig } from './featureFlags'
 import { initErrorLogger, broadcastError } from './errorLogger'
-import { setApiKey, clearApiKey, hasApiKey, getMaskedKey } from './keyStore'
+import { appendRuntimeLog } from './runtimeLog'
+import { setApiKey, clearApiKey, hasApiKey, getMaskedKey, warmApiKeyStore } from './keyStore'
 import { validateApiKey } from './groq'
 import { setupAutoUpdater, quitAndInstall } from './autoUpdater'
+import { warmPasteAutomation } from './pasteTarget'
+import {
+  createVocabularySettingsWatcher,
+  normalizeVocabularyCorrections,
+  readVocabularyCorrectionsFromSettings,
+  type VocabularySettingsWatcher,
+} from './vocabulary'
 import {
   createMainWindow,
   createWidgetWindow,
@@ -104,6 +112,11 @@ function restoreSettings(): void {
     sessionManager.setInputLanguage(settings.inputLanguage)
     console.log('[main] Restored inputLanguage from settings:', settings.inputLanguage)
   }
+  // Restore output mode
+  if (settings.outputMode === 'paste' || settings.outputMode === 'clipboard') {
+    sessionManager.setOutputMode(settings.outputMode)
+    console.log('[main] Restored outputMode from settings:', settings.outputMode)
+  }
   // Restore dictation key preference
   if (settings.dictationKey === 'fn' || settings.dictationKey === 'right-option') {
     keyboardManager.setDictationKey(settings.dictationKey)
@@ -114,6 +127,8 @@ function restoreSettings(): void {
     keyboardManager.setActivationMode(settings.activationMode)
     console.log('[main] Restored activationMode from settings:', settings.activationMode)
   }
+  sessionManager.setVocabularyCorrections(readVocabularyCorrectionsFromSettings(settings))
+  console.log('[main] Restored vocabulary corrections from settings')
 }
 
 // Developer access flag — set after server-side whitelist verification
@@ -121,6 +136,26 @@ let isDevVerified = false
 
 // Background config refresh interval
 let configRefreshInterval: ReturnType<typeof setInterval> | null = null
+let settingsHotReloadWatcher: VocabularySettingsWatcher | null = null
+
+function startSettingsHotReload(): void {
+  if (settingsHotReloadWatcher) return
+  settingsHotReloadWatcher = createVocabularySettingsWatcher(
+    getSettingsPath(),
+    (entries) => {
+      sessionManager.setVocabularyCorrections(entries)
+      console.log('[main] Hot reloaded vocabulary corrections:', entries.length)
+    },
+    {
+      logger: (message) => console.warn('[main]', message),
+    },
+  )
+}
+
+function stopSettingsHotReload(): void {
+  settingsHotReloadWatcher?.close()
+  settingsHotReloadWatcher = null
+}
 
 /** Fetch server config using the stored auth token, update sessionManager. Non-blocking. */
 async function refreshServerConfig(): Promise<void> {
@@ -160,6 +195,18 @@ function stopConfigRefresh(): void {
   if (configRefreshInterval) {
     clearInterval(configRefreshInterval)
     configRefreshInterval = null
+  }
+}
+
+function warmAccessibilityPermission(): void {
+  if (process.platform !== 'darwin') return
+  const trusted = systemPreferences.isTrustedAccessibilityClient(true)
+  console.log('[main] Accessibility preflight:', trusted ? 'trusted' : 'not trusted')
+  appendRuntimeLog('permissions', 'Accessibility preflight', { trusted })
+  if (!trusted) {
+    shell.openExternal('x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility').catch((err) => {
+      console.warn('[main] Failed to open Accessibility settings:', err instanceof Error ? err.message : err)
+    })
   }
 }
 
@@ -230,7 +277,7 @@ async function retrySessionFromAudio(sessionId: string): Promise<void> {
     }
 
     // 6. Raw-by-default: retry just re-transcribes and cleans (no LLM)
-    const output = cleanTranscript(transcript)
+    const output = sessionManager.prepareTranscriptForOutput(transcript)
     const errorMessage: string | null = null
 
     // 7. Update DB
@@ -371,6 +418,11 @@ function setupSessionPersistence(): void {
       createdAt: session.createdAt
     })
     console.log('[main] Session saved:', session.sessionId, session.status)
+
+    const latestSession = getSessions(1)[0]
+    if (latestSession) {
+      getMainWindow()?.webContents.send('session:created', latestSession)
+    }
   }
 }
 
@@ -665,6 +717,31 @@ function setupIPC(): void {
     return loadSettings().inputLanguage || 'en'
   })
 
+  // Personal vocabulary corrections (user-facing, NOT dev-gated)
+  ipcMain.on('settings:vocabulary-corrections', (_event, entries: unknown) => {
+    const normalized = normalizeVocabularyCorrections(entries)
+    console.log('[main] Vocabulary corrections changed:', normalized.length)
+    sessionManager.setVocabularyCorrections(normalized)
+    saveSetting('vocabularyCorrections', normalized)
+  })
+
+  ipcMain.handle('settings:get-vocabulary-corrections', () => {
+    return sessionManager.getVocabularyCorrections()
+  })
+
+  // Output mode setting
+  ipcMain.on('settings:output-mode', (_event, mode: string) => {
+    console.log('[main] Output mode changed to:', mode)
+    if (mode === 'paste' || mode === 'clipboard') {
+      sessionManager.setOutputMode(mode)
+      saveSetting('outputMode', mode)
+    }
+  })
+
+  ipcMain.handle('settings:get-output-mode', () => {
+    return loadSettings().outputMode || 'paste'
+  })
+
   // Dictation key setting
   ipcMain.on('settings:dictation-key', (_event, key: string) => {
     console.log('[main] Dictation key changed to:', key)
@@ -809,9 +886,10 @@ app.on('open-url', (event, url) => {
   }
 })
 
-app.whenReady().then(() => {
+app.whenReady().then(async () => {
   initDB()
   restoreSettings()
+  startSettingsHotReload()
   createMainWindow()
   createWidgetWindow()
   createTray()
@@ -822,6 +900,8 @@ app.whenReady().then(() => {
   setupSessionPersistence()
   setupIPC()
   setupAutoUpdater()
+  warmAccessibilityPermission()
+  await warmPasteAutomation()
 
   // Setup keyboard AFTER IPC so that a key listener crash doesn't block IPC registration
   try {
@@ -829,6 +909,8 @@ app.whenReady().then(() => {
   } catch (err) {
     console.error('[main] setupKeyboard failed (app will still work, but hotkeys disabled):', err instanceof Error ? err.message : err)
   }
+
+  setTimeout(() => warmApiKeyStore(), 500)
 
   // Pre-download the on-device whisper model in the background so the cloud→local
   // fallback (and no-key mode) is ready when needed. The server is NOT started
@@ -872,6 +954,7 @@ app.on('before-quit', () => {
   fasterWhisperManager.stopServer()
   localLLMManager.stopServer()
   stopConfigRefresh()
+  stopSettingsHotReload()
   // Unregister any remaining global shortcuts
   globalShortcut.unregisterAll()
   closeDB()

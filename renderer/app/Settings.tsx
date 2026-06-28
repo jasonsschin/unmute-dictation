@@ -1,5 +1,5 @@
-import { useState, useEffect, useCallback } from 'react'
-import type { UsageSummary } from '../shared/types'
+import { useState, useEffect, useCallback, useRef } from 'react'
+import type { UsageSummary, VocabularyCorrection } from '../shared/types'
 
 interface AudioDevice {
   deviceId: string
@@ -18,6 +18,9 @@ export default function Settings({ onDictationKeyChange }: SettingsProps = {}) {
   const [soundFeedback, setSoundFeedback] = useState(true)
   const [autoPunctuation, setAutoPunctuation] = useState(true)
   const [inputLanguage, setInputLanguage] = useState<'en' | 'hinglish'>('en')
+  const [vocabularyCorrections, setVocabularyCorrections] = useState<VocabularyCorrection[]>([])
+  const [vocabularyDraft, setVocabularyDraft] = useState({ from: '', to: '' })
+  const vocabularyLoadedRef = useRef(false)
   const [widgetPosition, setWidgetPosition] = useState<'center' | 'right'>('center')
   const [dictationKey, setDictationKey] = useState<'fn' | 'right-option'>('fn')
   const [activationMode, setActivationMode] = useState<'tap-toggle' | 'push-to-talk' | 'double-tap-push'>('tap-toggle')
@@ -88,6 +91,15 @@ export default function Settings({ onDictationKeyChange }: SettingsProps = {}) {
     window.electronAPI.getInputLanguage().then((v: string) => {
       if (v === 'en' || v === 'hinglish') setInputLanguage(v)
     })
+    window.electronAPI.getVocabularyCorrections().then((entries) => {
+      setVocabularyCorrections(entries)
+      vocabularyLoadedRef.current = true
+    }).catch(() => {
+      vocabularyLoadedRef.current = true
+    })
+    window.electronAPI.getOutputMode().then((v: string) => {
+      if (v === 'paste' || v === 'clipboard') setOutputMode(v)
+    })
     window.electronAPI.getDictationKey().then((v: string) => {
       if (v === 'fn' || v === 'right-option') setDictationKey(v)
     })
@@ -107,6 +119,11 @@ export default function Settings({ onDictationKeyChange }: SettingsProps = {}) {
       window.electronAPI.removeAllListeners('whisper:download-progress')
     }
   }, [])
+
+  useEffect(() => {
+    if (!vocabularyLoadedRef.current) return
+    window.electronAPI.setVocabularyCorrections(vocabularyCorrections)
+  }, [vocabularyCorrections])
 
   async function handleResetUsage() {
     if (usageResetting) return
@@ -184,6 +201,30 @@ export default function Settings({ onDictationKeyChange }: SettingsProps = {}) {
     const lang = value as 'en' | 'hinglish'
     setInputLanguage(lang)
     window.electronAPI.setInputLanguage(lang)
+  }
+
+  function handleAddVocabularyCorrection() {
+    const from = vocabularyDraft.from.trim().replace(/\s+/g, ' ')
+    const to = vocabularyDraft.to.trim().replace(/\s+/g, ' ')
+    if (!from || !to || from.toLocaleLowerCase() === to.toLocaleLowerCase()) return
+    setVocabularyCorrections((entries) => [...entries, { from, to, enabled: true }])
+    setVocabularyDraft({ from: '', to: '' })
+  }
+
+  function handleUpdateVocabularyCorrection(index: number, patch: Partial<VocabularyCorrection>) {
+    setVocabularyCorrections((entries) => entries.map((entry, i) => (
+      i === index ? { ...entry, ...patch } : entry
+    )))
+  }
+
+  function handleRemoveVocabularyCorrection(index: number) {
+    setVocabularyCorrections((entries) => entries.filter((_, i) => i !== index))
+  }
+
+  function handleOutputModeChange(value: string) {
+    const mode = value as 'paste' | 'clipboard'
+    setOutputMode(mode)
+    window.electronAPI.setOutputMode(mode)
   }
 
   function handleDictationKeyChange(value: string) {
@@ -539,7 +580,7 @@ export default function Settings({ onDictationKeyChange }: SettingsProps = {}) {
               { value: 'clipboard', label: 'Clipboard' },
             ]}
             value={outputMode}
-            onChange={(v) => setOutputMode(v as 'paste' | 'clipboard')}
+            onChange={handleOutputModeChange}
           />
         </SettingRow>
         <SettingRow label="Sound feedback" description="Play sounds on start / stop">
@@ -561,6 +602,72 @@ export default function Settings({ onDictationKeyChange }: SettingsProps = {}) {
         <SettingRow label="Launch at login" description="Start Unmute when you log in">
           <Toggle checked={launchAtLogin} onChange={setLaunchAtLogin} />
         </SettingRow>
+      </div>
+
+      {/* ═══ Personal Vocabulary ═══ */}
+      <SectionHeader icon={<VocabularyIcon />} title="Personal Vocabulary" />
+      <div className="bg-surface-2 border border-border rounded-2xl overflow-hidden mb-3 shadow-sm">
+        <div className="px-5 py-4 border-b border-border">
+          <div className="grid grid-cols-[1fr_1fr_auto] gap-2">
+            <input
+              value={vocabularyDraft.from}
+              onChange={(e) => setVocabularyDraft((draft) => ({ ...draft, from: e.target.value }))}
+              onKeyDown={(e) => { if (e.key === 'Enter') handleAddVocabularyCorrection() }}
+              placeholder="Heard as"
+              spellCheck={false}
+              className="min-w-0 bg-cream-mid border border-border-md rounded-[10px] px-3 py-2 text-[12px] text-ink outline-none focus:border-ink/30 transition-colors"
+            />
+            <input
+              value={vocabularyDraft.to}
+              onChange={(e) => setVocabularyDraft((draft) => ({ ...draft, to: e.target.value }))}
+              onKeyDown={(e) => { if (e.key === 'Enter') handleAddVocabularyCorrection() }}
+              placeholder="Replace with"
+              spellCheck={false}
+              className="min-w-0 bg-cream-mid border border-border-md rounded-[10px] px-3 py-2 text-[12px] text-ink outline-none focus:border-ink/30 transition-colors"
+            />
+            <button
+              onClick={handleAddVocabularyCorrection}
+              disabled={!vocabularyDraft.from.trim() || !vocabularyDraft.to.trim()}
+              className="px-3.5 py-2 rounded-[10px] text-[12px] font-semibold bg-ink text-white shadow-sm disabled:opacity-40 disabled:cursor-not-allowed hover:opacity-90 transition-opacity whitespace-nowrap"
+            >
+              Add
+            </button>
+          </div>
+        </div>
+        {vocabularyCorrections.length === 0 ? (
+          <div className="px-5 py-4 text-[12px] text-ink-35">
+            Add names, product terms, and phrases that speech recognition often mishears.
+          </div>
+        ) : (
+          <div>
+            {vocabularyCorrections.map((entry, index) => (
+              <div key={index} className="grid grid-cols-[auto_1fr_1fr_auto] items-center gap-2 px-5 py-3 border-b border-border last:border-b-0">
+                <Toggle
+                  checked={entry.enabled}
+                  onChange={(enabled) => handleUpdateVocabularyCorrection(index, { enabled })}
+                />
+                <input
+                  value={entry.from}
+                  onChange={(e) => handleUpdateVocabularyCorrection(index, { from: e.target.value })}
+                  spellCheck={false}
+                  className="min-w-0 bg-cream-mid border border-border-md rounded-[10px] px-3 py-2 text-[12px] text-ink outline-none focus:border-ink/30 transition-colors"
+                />
+                <input
+                  value={entry.to}
+                  onChange={(e) => handleUpdateVocabularyCorrection(index, { to: e.target.value })}
+                  spellCheck={false}
+                  className="min-w-0 bg-cream-mid border border-border-md rounded-[10px] px-3 py-2 text-[12px] text-ink outline-none focus:border-ink/30 transition-colors"
+                />
+                <button
+                  onClick={() => handleRemoveVocabularyCorrection(index)}
+                  className="px-2.5 py-2 rounded-[10px] text-[12px] font-semibold text-ink-35 hover:text-red-500 hover:bg-cream-mid transition-colors"
+                >
+                  Remove
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
       </div>
 
       {/* ═══ Appearance ═══ */}
@@ -849,6 +956,15 @@ function BehaviorIcon() {
     <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
       <path d="M8 14A6 6 0 1 0 8 2a6 6 0 0 0 0 12z" />
       <path d="M8 5v4l2 2" />
+    </svg>
+  )
+}
+
+function VocabularyIcon() {
+  return (
+    <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round">
+      <path d="M3 3h10M3 8h10M3 13h5" />
+      <path d="M11 11l1.5 1.5L15 10" />
     </svg>
   )
 }

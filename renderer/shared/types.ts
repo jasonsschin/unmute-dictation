@@ -39,6 +39,12 @@ export interface UsageSummary {
   allTime: UsageWindow
 }
 
+export interface VocabularyCorrection {
+  from: string
+  to: string
+  enabled: boolean
+}
+
 export interface ElectronAPI {
   onRecordingStart: (callback: (mode: 'dictation' | 'instruction', sessionId?: string) => void) => void
   onRecordingStop: (callback: () => void) => void
@@ -51,6 +57,7 @@ export interface ElectronAPI {
   getSessions: () => Promise<Session[]>
   retrySession: (sessionId: string) => void
   onRetryStatus: (callback: (sessionId: string, status: 'processing' | 'done' | 'error', data?: Partial<Session>) => void) => void
+  onSessionCreated: (callback: (session: Session) => void) => void
   cancelSession: () => void
   undoCancel: () => void
   onSessionCancelled: (callback: () => void) => void
@@ -117,6 +124,12 @@ export interface ElectronAPI {
   // Input language (user-facing: English / Hinglish)
   setInputLanguage: (language: 'en' | 'hinglish') => void
   getInputLanguage: () => Promise<string>
+  // Personal vocabulary corrections
+  setVocabularyCorrections: (entries: VocabularyCorrection[]) => void
+  getVocabularyCorrections: () => Promise<VocabularyCorrection[]>
+  // Output mode
+  setOutputMode: (mode: 'paste' | 'clipboard') => void
+  getOutputMode: () => Promise<string>
   // Dictation key + activation mode
   setDictationKey: (key: 'fn' | 'right-option') => void
   getDictationKey: () => Promise<string>
