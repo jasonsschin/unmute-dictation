@@ -88,6 +88,12 @@ npm run dist         # build a macOS .dmg (unsigned)
 Native helpers are built via `npm run compile:native` (run automatically before
 `dev`/`build`).
 
+Whisper packaging requires an existing Homebrew `whisper-cpp` installation and
+Xcode Command Line Tools. `npm run compile:whisper` refreshes both executables,
+bundles their transitive libraries and GGML backends, rewrites library paths to
+be portable, and signs and checks the result. It does not install system packages.
+Run `npm run test:whisper` on macOS to check dependency bundling and relocation.
+
 ## Project structure
 
 ```

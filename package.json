@@ -4,6 +4,7 @@
   "description": "Voice-first text manipulation desktop app",
   "main": "./dist/electron/main.js",
   "scripts": {
+    "test:whisper": "node --test tests/whisper-packaging.test.js",
     "dev": "electron-vite dev",
     "build": "electron-vite build",
     "preview": "electron-vite preview",
